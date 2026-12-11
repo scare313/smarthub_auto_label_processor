@@ -8,11 +8,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { exec } from "node:child_process";
-import { LABELS_DIR, todayIST } from "./config.js";
+import { LABELS_DIR, todayIST, LABEL_FETCH_CHUNK } from "./config.js";
 import { resolveChannel } from "./config.js";
 import { store } from "./store.js";
 import { log } from "./log.js";
 import { rowsFromOrders, writeRowsToXlsx } from "./picklist.js";
+import { mergePdfBuffers } from "./merge.js";
 
 // Today's date in IST (Asia/Kolkata) as YYYY-MM-DD — used to group print output
 // by the day it was PRINTED (not by each order's ship date), so a day's morning
@@ -121,7 +122,9 @@ export async function printNewLabels(client, { channelKeys, date, open = true, a
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   const results = [];
 
+  const channelErrors = [];
   for (const [channelKey, orders] of byChannel) {
+   try {
     const channel = resolveChannel(channelKey);
     // Sort by SKU so the combined PDF (which SmartHub renders in orderIds order)
     // comes out grouped by SKU, matching the pick manifest.
@@ -130,20 +133,54 @@ export async function printNewLabels(client, { channelKeys, date, open = true, a
     const ids = orders.map((o) => o.customerShipmentId);
     log.step(`[${channelKey}] Combining ${ids.length} ${all ? "" : "unprinted "}label(s)... (SKU-sorted)`);
 
-    let url;
+    // Ask for the labels in CHUNKS instead of one giant document.
+    //
+    // SmartHub builds the combined PDF on demand, so one 32-label request is
+    // the slowest and most fragile shape we can ask for: it has repeatedly
+    // either timed out or come back INTERNAL_FAILURE, and a single failure threw
+    // away the whole batch. Packing was chunked at 15 for the same reason long
+    // ago; this path never was. Smaller requests return far sooner, each lands
+    // well inside the timeouts, and one bad chunk now costs only that chunk -
+    // the rest still print.
+    const chunks = [];
+    for (let i = 0; i < ids.length; i += LABEL_FETCH_CHUNK) chunks.push(ids.slice(i, i + LABEL_FETCH_CHUNK));
+
+    const parts = [];
     let ordersIncluded = [];
     let docErrors = [];
-    try {
-      ({ url, ordersIncluded = [], errors: docErrors = [] } = await client.retrieveCombinedLabelUrl(
-        ids,
-        channel.marketplace
-      ));
-    } catch (e) {
-      log.err(`[${channelKey}] Could not retrieve combined PDF: ${e.message}`);
-      store.audit(channelKey, "print-error", e.message);
+    let chunkFailures = 0;
+
+    for (let i = 0; i < chunks.length; i++) {
+      const part = chunks[i];
+      const label = chunks.length > 1 ? ` (part ${i + 1}/${chunks.length}, ${part.length})` : "";
+      try {
+        const r = await client.retrieveCombinedLabelUrl(part, channel.marketplace);
+        if (!r || !r.url) throw new Error("SmartHub returned no document URL");
+        const bytes = await client.downloadBytes(r.url);
+        parts.push(bytes);
+        ordersIncluded.push(...(r.ordersIncluded || []));
+        docErrors.push(...(r.errors || []));
+        if (chunks.length > 1) log.info(`[${channelKey}] fetched${label}`);
+      } catch (e) {
+        // Keep going: the orders in a failed chunk simply stay unprinted and
+        // are picked up next time, instead of costing the whole batch.
+        chunkFailures++;
+        log.err(`[${channelKey}] label fetch failed${label}: ${e.message}`);
+        store.audit(channelKey, "print-error", `${label.trim() || "single"}: ${e.message}`.slice(0, 160));
+      }
+    }
+
+    if (!parts.length) {
+      log.err(
+        `[${channelKey}] Could not fetch any labels (${chunkFailures}/${chunks.length} request(s) failed). ` +
+          `Nothing marked printed - these orders stay in the queue and will be retried.`
+      );
       continue;
     }
-    const bytes = await client.downloadBytes(url);
+    if (chunkFailures) {
+      log.warn(`[${channelKey}] ${chunkFailures} of ${chunks.length} label request(s) failed; printing the rest.`);
+    }
+    const bytes = parts.length === 1 ? parts[0] : await mergePdfBuffers(parts);
 
     // Item 1: only what is actually in the PDF may be marked printed.
     const { printed, missing, trustedRequest } = splitByIncluded(orders, ordersIncluded, docErrors);
@@ -252,13 +289,34 @@ export async function printNewLabels(client, { channelKeys, date, open = true, a
       openFile(file);
       if (pickFile) openFile(pickFile);
     }
+   } catch (e) {
+    // A print must never end in silence. Before this, an unexpected throw here
+    // left the operator staring at "Combining 32 label(s)..." with no file and
+    // no reason, which is exactly how a stalled print looked indistinguishable
+    // from a slow one.
+    channelErrors.push(`${channelKey}: ${e.message}`);
+    log.err(`[${channelKey}] print failed: ${e.message}`);
+    store.audit(channelKey, "print-error", String(e.message).slice(0, 160));
+   }
   }
 
   // Remember this run's files so `reprint` can reopen them after a print failure.
   if (results.length) store.setLastPrint(results.map((r) => r.file));
 
   const total = results.reduce((s, r) => s + r.count, 0);
-  log.info(`Done. ${total} label(s) across ${results.length} channel(s).${open ? " Opening PDF(s) for printing." : ""}`);
+  if (!results.length) {
+    log.err(
+      `Print produced NO file. ${source.length} label(s) were queued` +
+        (channelErrors.length ? ` — ${channelErrors.join("; ")}` : " and no channel reported a reason") +
+        ". They stay unprinted and will be retried."
+    );
+  } else {
+    log.info(
+      `Done. ${total} label(s) across ${results.length} channel(s).` +
+        (channelErrors.length ? ` ${channelErrors.length} channel(s) failed: ${channelErrors.join("; ")}` : "") +
+        (open ? " Opening PDF(s) for printing." : "")
+    );
+  }
   return results;
 }
 

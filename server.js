@@ -543,9 +543,22 @@ app.post("/api/peer/confirm-print", peerAuth, (req, res) => {
   }
 });
 
+// How long the hub waits for a peer to hand over its labels.
+//
+// This used to be 180s, which was SHORTER than the peer's own worst case: one
+// channel alone is allowed 120s for the document call plus 180s for the
+// download, and a peer has four channels to work through. The hub was
+// abandoning work it had asked for and that was still running - the labels were
+// built, nobody collected them, and the heartbeat reported the peer
+// "unreachable" because it was busy doing exactly what it was told.
+//
+// Chunking the document fetch makes each request far quicker, but the ceiling
+// has to clear the peer's real worst case, not sit under it.
+const PEER_PRINT_TIMEOUT_MS = 15 * 60 * 1000;
+
 async function fetchPeer(peer, { all = false } = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 180000); // peer may be mid-cycle; allow up to 3 min
+  const timer = setTimeout(() => controller.abort(), PEER_PRINT_TIMEOUT_MS);
   try {
     const r = await fetch(`${peer.url}/api/peer/print`, {
       method: "POST",
