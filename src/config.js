@@ -176,15 +176,6 @@ export function isTransientError(detail) {
 }
 
 // How many days of daily state.json backups and agent log files to keep.
-// How many labels to request per document call.
-//
-// SmartHub builds the combined PDF on demand, so the request time grows with
-// the batch. Asking for 30+ at once has repeatedly timed out or returned
-// INTERNAL_FAILURE, and one failure cost the entire batch. Packing has been
-// chunked at 15 for the same reason since the first 503s; this is the same
-// medicine for the document call.
-export const LABEL_FETCH_CHUNK = 10;
-
 export const BACKUP_RETENTION_DAYS = 14;
 
 // How long to remember that a pick task is finished. Past this it is dropped
