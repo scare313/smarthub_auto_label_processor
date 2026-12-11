@@ -185,19 +185,6 @@ export function isTransientError(detail) {
 // medicine for the document call.
 export const LABEL_FETCH_CHUNK = 10;
 
-// Downloading the generated PDF from smartcommerce-bulk-order-artifacts is the
-// slow part, and it is wildly variable: the same 10-label document came back in
-// 98s once and blew past 180s twice in the same run. So allow longer, and retry
-// once - a chunk that times out is usually just slow, not broken.
-export const LABEL_DOWNLOAD_TIMEOUT_MS = 5 * 60 * 1000;
-export const LABEL_FETCH_ATTEMPTS = 2;
-
-// Hard ceiling on one channel's label fetching. Without it, 4 chunks x 2
-// attempts x 5 min could run 40 minutes and blow past the hub's patience,
-// leaving nothing printed. When the budget runs out we print what we have and
-// leave the rest queued - a partial print beats a timeout.
-export const LABEL_FETCH_BUDGET_MS = 8 * 60 * 1000;
-
 export const BACKUP_RETENTION_DAYS = 14;
 
 // How long to remember that a pick task is finished. Past this it is dropped

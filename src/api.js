@@ -6,7 +6,7 @@
 // call here is automatically authenticated as long as the session is alive.
 
 import { chromium } from "playwright";
-import { BASE_URL, PROFILE_DIR, LABEL_DOWNLOAD_TIMEOUT_MS } from "./config.js";
+import { BASE_URL, PROFILE_DIR } from "./config.js";
 import { log } from "./log.js";
 
 // SmartHub API calls can be slow on some accounts/links (the default Playwright
@@ -388,8 +388,8 @@ export class SmartHubClient {
   // Download a (presigned S3) URL and return its bytes. No auth headers — the
   // URL is already signed; sending our smarthub headers can break the S3 request.
   // Generous timeout: combined label PDFs can be several MB over a slow link.
-  async downloadBytes(url, timeout = LABEL_DOWNLOAD_TIMEOUT_MS) {
-    const resp = await this.context.request.get(url, { timeout });
+  async downloadBytes(url) {
+    const resp = await this.context.request.get(url, { timeout: 180000 });
     if (!resp.ok()) throw new Error(`downloadBytes: HTTP ${resp.status()}`);
     return Buffer.from(await resp.body());
   }

@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { exec } from "node:child_process";
-import { LABELS_DIR, todayIST, LABEL_FETCH_CHUNK, LABEL_FETCH_ATTEMPTS, LABEL_FETCH_BUDGET_MS } from "./config.js";
+import { LABELS_DIR, todayIST, LABEL_FETCH_CHUNK } from "./config.js";
 import { resolveChannel } from "./config.js";
 import { store } from "./store.js";
 import { log } from "./log.js";
@@ -150,53 +150,24 @@ export async function printNewLabels(client, { channelKeys, date, open = true, a
     let docErrors = [];
     let chunkFailures = 0;
 
-    const deadline = Date.now() + LABEL_FETCH_BUDGET_MS;
-    let ranOutOfTime = false;
-
     for (let i = 0; i < chunks.length; i++) {
       const part = chunks[i];
       const label = chunks.length > 1 ? ` (part ${i + 1}/${chunks.length}, ${part.length})` : "";
-
-      if (Date.now() > deadline) {
-        // Print what we have rather than keep a slow service waiting while the
-        // hub's patience runs out and the whole run yields nothing.
-        ranOutOfTime = true;
-        chunkFailures += chunks.length - i;
-        log.warn(`[${channelKey}] time budget reached — skipping${label} and ${chunks.length - i - 1} more; they stay queued.`);
-        break;
-      }
-
-      let got = null;
-      let lastErr = null;
-      for (let attempt = 1; attempt <= LABEL_FETCH_ATTEMPTS; attempt++) {
-        try {
-          const r = await client.retrieveCombinedLabelUrl(part, channel.marketplace);
-          if (!r || !r.url) throw new Error("SmartHub returned no document URL");
-          got = { bytes: await client.downloadBytes(r.url), r };
-          break;
-        } catch (e) {
-          lastErr = e;
-          const more = attempt < LABEL_FETCH_ATTEMPTS && Date.now() < deadline;
-          log.warn(`[${channelKey}] label fetch${label} attempt ${attempt}/${LABEL_FETCH_ATTEMPTS} failed: ${e.message.slice(0, 120)}${more ? " — retrying" : ""}`);
-          if (!more) break;
-        }
-      }
-
-      if (got) {
-        parts.push(got.bytes);
-        ordersIncluded.push(...(got.r.ordersIncluded || []));
-        docErrors.push(...(got.r.errors || []));
+      try {
+        const r = await client.retrieveCombinedLabelUrl(part, channel.marketplace);
+        if (!r || !r.url) throw new Error("SmartHub returned no document URL");
+        const bytes = await client.downloadBytes(r.url);
+        parts.push(bytes);
+        ordersIncluded.push(...(r.ordersIncluded || []));
+        docErrors.push(...(r.errors || []));
         if (chunks.length > 1) log.info(`[${channelKey}] fetched${label}`);
-      } else {
+      } catch (e) {
         // Keep going: the orders in a failed chunk simply stay unprinted and
         // are picked up next time, instead of costing the whole batch.
         chunkFailures++;
-        log.err(`[${channelKey}] label fetch failed${label}: ${lastErr && lastErr.message}`);
-        store.audit(channelKey, "print-error", `${label.trim() || "single"}: ${lastErr && lastErr.message}`.slice(0, 160));
+        log.err(`[${channelKey}] label fetch failed${label}: ${e.message}`);
+        store.audit(channelKey, "print-error", `${label.trim() || "single"}: ${e.message}`.slice(0, 160));
       }
-    }
-    if (ranOutOfTime) {
-      log.warn(`[${channelKey}] stopped after ${Math.round(LABEL_FETCH_BUDGET_MS / 60000)} min; the remaining labels will print next run.`);
     }
 
     if (!parts.length) {
